@@ -28,7 +28,7 @@ EMBEDDED_TEMPLATES = {'base.html': '<!doctype html><html lang="es"><head><meta c
 app.jinja_loader = DictLoader(EMBEDDED_TEMPLATES)
 ALLOWED_RESULTS = ['PEDIDO CONCRETADO', 'SIN NECESIDAD DE REPOSICION', 'CLIENTE AUSENTE', 'CLIENTE CERRADO', 'VISITA REPROGRAMADA', 'CLIENTE INACTIVO']
 DAYS = ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO', 'DOMINGO']
-APP_VERSION = '2026.11.13.29'
+APP_VERSION = '2026.12.02.30'
 RIVERA_TZ = ZoneInfo('America/Montevideo')
 
 def utc_now_naive():
@@ -504,138 +504,33 @@ def load_embedded_routes():
         return []
 
 def sync_embedded_routes():
-    """Sincroniza las rutas maestras sin borrar visitas, quejas ni historial."""
+    """
+    El archivo routes_embedded.json es SOLO una fuente de carga inicial.
+    Si PostgreSQL ya contiene clientes, la base es la fuente definitiva y
+    nunca se sobrescriben altas, bajas, cambios de ruta, orden ni vendedor.
+    """
+    if Client.query.count() > 0:
+        return
+
     rows = load_embedded_routes()
     if not rows:
         return
 
-    existing = Client.query.order_by(Client.id).all()
-    used_ids = set()
-
-    by_uid = {}
-    by_name_addr = {}
-    by_code = {}
-    for c in existing:
-        if c.route_uid:
-            by_uid.setdefault(str(c.route_uid), []).append(c)
-        key_na = (normalize_route_text(c.name), normalize_route_text(c.address))
-        by_name_addr.setdefault(key_na, []).append(c)
-        code_key = normalize_route_text(c.code)
-        if code_key:
-            by_code.setdefault(code_key, []).append(c)
-
-    embedded_code_counts = {}
     for r in rows:
-        code_key = normalize_route_text(r.get('source_code') or r.get('provisional_code'))
-        if code_key:
-            embedded_code_counts[code_key] = embedded_code_counts.get(code_key, 0) + 1
-
-    changed = 0
-    created = 0
-
-    def first_unused(candidates):
-        for candidate in candidates or []:
-            if candidate.id not in used_ids:
-                return candidate
-        return None
-
-    for r in rows:
-        route_uid = str(r.get('route_uid') or '').strip()
-        source_code = str(r.get('source_code') or '').strip()
-        provisional_code = str(r.get('provisional_code') or '').strip()
-        target_code = source_code or provisional_code
-        target_name = str(r.get('name') or '').strip()
-        target_address = str(r.get('address') or '').strip()
-        target_seller = str(r.get('seller') or '').strip().title()
-        target_day = normalize_day(r.get('day'))
-        try:
-            target_order = int(r.get('approved_order') or 0)
-        except Exception:
-            target_order = 0
-
-        c = None
-
-        # 1. Identificador persistente de esta fila de ruta.
-        if route_uid:
-            c = first_unused(by_uid.get(route_uid))
-
-        # 2. Nombre + dirección exactos normalizados (principalmente dirección).
-        if not c:
-            key_na = (normalize_route_text(target_name), normalize_route_text(target_address))
-            c = first_unused(by_name_addr.get(key_na))
-
-        # 3. Código solo cuando es único en la nueva fuente.
-        code_key = normalize_route_text(target_code)
-        if not c and code_key and embedded_code_counts.get(code_key) == 1:
-            c = first_unused(by_code.get(code_key))
-
-        if not c:
-            c = Client(
-                route_uid=route_uid or None,
-                code=target_code or next_client_code(),
-                name=target_name,
-                address=target_address,
-                seller=target_seller,
-                day=target_day,
-                original_order=target_order,
-                optimized_order=target_order,
-                latitude=r.get('latitude'),
-                longitude=r.get('longitude'),
-                active=True,
-            )
-            db.session.add(c)
-            db.session.flush()
-            existing.append(c)
-            created += 1
-            changed += 1
-        else:
-            updates = {
-                'route_uid': route_uid or c.route_uid,
-                'name': target_name,
-                'address': target_address,
-                'seller': target_seller,
-                'day': target_day,
-                'original_order': target_order,
-                'optimized_order': target_order,
-                'active': True,
-            }
-            # Si el Excel no tenía código, conservamos un código existente válido.
-            if source_code:
-                updates['code'] = source_code
-            elif not str(c.code or '').strip():
-                updates['code'] = provisional_code or next_client_code()
-
-            # No borrar una coordenada ya geocodificada si el Excel la deja vacía.
-            if r.get('latitude') is not None and r.get('longitude') is not None:
-                updates['latitude'] = r.get('latitude')
-                updates['longitude'] = r.get('longitude')
-
-            for field, value in updates.items():
-                if getattr(c, field) != value:
-                    setattr(c, field, value)
-                    changed += 1
-
-        used_ids.add(c.id)
-
-    # Clientes que ya no figuran en el documento dejan de aparecer en rutas,
-    # pero permanecen en la base para conservar todas sus visitas históricas.
-    for c in existing:
-        if c.id not in used_ids and c.active:
-            c.active = False
-            changed += 1
-
-    if changed:
-        db.session.commit()
-
-    # Segunda pasada: recuperar coordenadas ya conocidas de direcciones repetidas.
-    reused = 0
-    for c in Client.query.filter_by(active=True).filter(
-        db.or_(Client.latitude.is_(None), Client.longitude.is_(None))
-    ).all():
-        if reuse_known_coordinate(c):
-            reused += 1
-    if reused:
-        db.session.commit()
+        db.session.add(Client(
+            route_uid=r.get('route_uid'),
+            code=(r.get('source_code') or r.get('provisional_code') or next_client_code()),
+            name=str(r.get('name') or '').strip(),
+            address=str(r.get('address') or '').strip(),
+            seller=str(r.get('seller') or '').strip().title(),
+            day=normalize_day(r.get('day')),
+            original_order=int(r.get('approved_order') or 0),
+            optimized_order=int(r.get('approved_order') or 0),
+            latitude=r.get('latitude'),
+            longitude=r.get('longitude'),
+            active=True,
+        ))
+    db.session.commit()
 
 def seed_data():
     if Client.query.count() == 0:
@@ -1056,6 +951,9 @@ def client_create():
     order = next_route_order(seller, day)
     c = Client(code=code, name=name, address=address, seller=seller, day=day, original_order=order, optimized_order=order, active=True)
     db.session.add(c)
+    db.session.flush()
+    if not c.route_uid:
+        c.route_uid = f'MANUAL-{c.id}'
     db.session.commit()
     flash('Cliente agregado. Quedó al final de la ruta; conviene volver a optimizar ese día.', 'success')
     return redirect(url_for('clients_admin', seller=seller, day=day))

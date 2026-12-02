@@ -1,9 +1,11 @@
-RIMEL v2026.11.13.29
+RIMEL v2026.12.02.30
 
-Corrección integral de pines en Rivera.
-- CUARO = AVENIDA 1825.
-- ArcGIS + Photon + Nominatim, todos restringidos a Rivera, Uruguay.
-- No se aceptan coordenadas fuera de Rivera.
-- No se inventan coordenadas.
-- 'Sin direccion' se completa solo si existe una coincidencia inequívoca del mismo cliente en la misma ruta.
-- El mapa continúa geocodificando hasta completar la ruta.
+CORRECCIÓN DE PERSISTENCIA DE RUTAS
+- PostgreSQL pasa a ser la fuente definitiva de clientes y rutas una vez inicializada la base.
+- routes_embedded.json se usa únicamente para la carga inicial de una base vacía.
+- Un cliente dado de baja ya no vuelve a activarse tras reinicios o deploys.
+- Un cliente agregado manualmente ya no se desactiva por no existir en routes_embedded.json.
+- Cambios de vendedor, día, dirección y orden quedan persistidos.
+- Los clientes creados manualmente reciben un identificador interno MANUAL-<id>.
+- No se eliminan visitas, quejas ni historial.
+- Se mantienen las validaciones geográficas y el mapa de la V29.
