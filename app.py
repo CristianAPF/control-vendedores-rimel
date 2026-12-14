@@ -28,7 +28,7 @@ EMBEDDED_TEMPLATES = {'base.html': '<!doctype html><html lang="es"><head><meta c
 app.jinja_loader = DictLoader(EMBEDDED_TEMPLATES)
 ALLOWED_RESULTS = ['PEDIDO CONCRETADO', 'SIN NECESIDAD DE REPOSICION', 'CLIENTE AUSENTE', 'CLIENTE CERRADO', 'VISITA REPROGRAMADA', 'CLIENTE INACTIVO']
 DAYS = ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO', 'DOMINGO']
-APP_VERSION = '2026.12.02.30'
+APP_VERSION = '2026.12.14.31'
 RIVERA_TZ = ZoneInfo('America/Montevideo')
 
 def utc_now_naive():
@@ -1144,6 +1144,178 @@ def save_client_coordinate():
     c.longitude = lon
     db.session.commit()
     return jsonify({'ok': True})
+
+
+@app.route('/admin/route-recovery', methods=['GET', 'POST'])
+@manager_required
+def route_recovery_admin():
+    """Diagnóstico y recuperación segura de rutas desde el maestro embebido.
+
+    La recuperación es aditiva: reactiva/reasigna los clientes del maestro
+    para vendedor+día y NO elimina clientes manuales ni visitas/historial.
+    """
+    master = load_embedded_routes()
+
+    if request.method == 'POST':
+        seller = request.form.get('seller', '').strip().title()
+        day = normalize_day(request.form.get('day', ''))
+        if not seller or day not in DAYS:
+            flash('Vendedor o día inválido.', 'error')
+            return redirect(url_for('route_recovery_admin'))
+
+        wanted = [
+            r for r in master
+            if str(r.get('seller') or '').strip().title() == seller
+            and normalize_day(r.get('day')) == day
+        ]
+        if not wanted:
+            flash(f'No hay ruta maestra para {seller} · {day}.', 'error')
+            return redirect(url_for('route_recovery_admin'))
+
+        existing = Client.query.order_by(Client.id).all()
+        by_uid = {}
+        by_name_addr = {}
+        by_code = {}
+        for c in existing:
+            if c.route_uid:
+                by_uid.setdefault(str(c.route_uid).strip(), []).append(c)
+            by_name_addr.setdefault(
+                (normalize_route_text(c.name), normalize_route_text(c.address)), []
+            ).append(c)
+            code_key = normalize_route_text(c.code)
+            if code_key:
+                by_code.setdefault(code_key, []).append(c)
+
+        used = set()
+        restored = 0
+        created = 0
+        unchanged = 0
+
+        def first_unused(items):
+            for item in items or []:
+                if item.id not in used:
+                    return item
+            return None
+
+        for r in wanted:
+            uid = str(r.get('route_uid') or '').strip()
+            source_code = str(r.get('source_code') or '').strip()
+            provisional_code = str(r.get('provisional_code') or '').strip()
+            target_code = source_code or provisional_code
+            target_name = str(r.get('name') or '').strip()
+            target_address = str(r.get('address') or '').strip()
+            target_order = int(r.get('approved_order') or 0)
+
+            client = first_unused(by_uid.get(uid)) if uid else None
+            if not client:
+                client = first_unused(by_name_addr.get(
+                    (normalize_route_text(target_name), normalize_route_text(target_address))
+                ))
+            if not client and target_code:
+                matches = by_code.get(normalize_route_text(target_code), [])
+                if len(matches) == 1:
+                    client = first_unused(matches)
+
+            if client:
+                changed = False
+                for field, value in (
+                    ('seller', seller),
+                    ('day', day),
+                    ('original_order', target_order),
+                    ('optimized_order', target_order),
+                    ('active', True),
+                ):
+                    if getattr(client, field) != value:
+                        setattr(client, field, value)
+                        changed = True
+                if uid and not client.route_uid:
+                    client.route_uid = uid
+                    changed = True
+                if changed:
+                    restored += 1
+                else:
+                    unchanged += 1
+                used.add(client.id)
+            else:
+                client = Client(
+                    route_uid=uid or None,
+                    code=target_code or next_client_code(),
+                    name=target_name,
+                    address=target_address,
+                    seller=seller,
+                    day=day,
+                    original_order=target_order,
+                    optimized_order=target_order,
+                    latitude=r.get('latitude'),
+                    longitude=r.get('longitude'),
+                    active=True,
+                )
+                db.session.add(client)
+                db.session.flush()
+                used.add(client.id)
+                created += 1
+
+        db.session.commit()
+        flash(
+            f'Ruta {seller} · {day} recuperada: {len(wanted)} del maestro; '
+            f'{restored} reactivados/reasignados, {created} recreados y '
+            f'{unchanged} ya estaban correctos. No se borró historial.',
+            'success'
+        )
+        return redirect(url_for('route_recovery_admin'))
+
+    master_counts = {}
+    for r in master:
+        seller = str(r.get('seller') or '').strip().title()
+        day = normalize_day(r.get('day'))
+        if seller and day:
+            master_counts[(seller, day)] = master_counts.get((seller, day), 0) + 1
+
+    db_counts = {}
+    for seller, day, active, count in (
+        db.session.query(Client.seller, Client.day, Client.active, db.func.count(Client.id))
+        .group_by(Client.seller, Client.day, Client.active)
+        .all()
+    ):
+        db_counts[(seller, day, bool(active))] = int(count)
+
+    sellers = sorted({k[0] for k in master_counts} | {k[0] for k in db_counts})
+    rows = []
+    for seller in sellers:
+        for day in DAYS:
+            master_n = master_counts.get((seller, day), 0)
+            active_n = db_counts.get((seller, day, True), 0)
+            inactive_n = db_counts.get((seller, day, False), 0)
+            if master_n or active_n or inactive_n:
+                rows.append((seller, day, master_n, active_n, inactive_n))
+
+    body = ['<!doctype html><html lang="es"><head><meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width,initial-scale=1">',
+            '<title>Recuperación de rutas RIMEL</title>',
+            '<style>body{font:15px system-ui;margin:24px;background:#f4f7fa;color:#202b38}'
+            '.box{max-width:1050px;margin:auto;background:#fff;padding:20px;border-radius:14px;border:1px solid #dbe3ea}'
+            'table{border-collapse:collapse;width:100%}th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}'
+            'th{background:#eef5f8}.bad{background:#fff1f1}.ok{background:#edf9f1}'
+            'button,a{display:inline-block;padding:8px 10px;border:0;border-radius:8px;background:#0876a8;color:#fff;text-decoration:none;font-weight:700}'
+            'select{padding:8px;margin-right:6px}.note{padding:12px;background:#fff7dc;border-radius:9px;margin:12px 0}</style></head><body><div class="box">',
+            '<h1>Recuperación de rutas</h1>',
+            '<p><a href="/">Volver al inicio</a></p>',
+            '<div class="note"><b>Seguro:</b> restaurar una ruta reactiva/reasigna los clientes del maestro. '
+            'No elimina clientes agregados manualmente y no borra visitas ni historial.</div>',
+            '<form method="post"><select name="seller">']
+    for seller in sellers:
+        body.append(f'<option value="{seller}">{seller}</option>')
+    body.append('</select><select name="day">')
+    for day in DAYS:
+        body.append(f'<option value="{day}">{day}</option>')
+    body.append('</select><button type="submit">Restaurar ruta seleccionada</button></form>')
+    body.append('<h2>Comparación actual</h2><table><thead><tr><th>Vendedor</th><th>Día</th><th>Maestro</th><th>Activos DB</th><th>Inactivos DB</th></tr></thead><tbody>')
+    for seller, day, master_n, active_n, inactive_n in rows:
+        cls = 'ok' if active_n >= master_n else 'bad'
+        body.append(f'<tr class="{cls}"><td>{seller}</td><td>{day}</td><td>{master_n}</td><td><b>{active_n}</b></td><td>{inactive_n}</td></tr>')
+    body.append('</tbody></table></div></body></html>')
+    return Response(''.join(body), mimetype='text/html')
+
 
 @app.route('/users', methods=['GET', 'POST'])
 @manager_required
