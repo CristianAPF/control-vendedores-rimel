@@ -28,7 +28,7 @@ EMBEDDED_TEMPLATES = {'base.html': '<!doctype html><html lang="es"><head><meta c
 app.jinja_loader = DictLoader(EMBEDDED_TEMPLATES)
 ALLOWED_RESULTS = ['PEDIDO CONCRETADO', 'SIN NECESIDAD DE REPOSICION', 'CLIENTE AUSENTE', 'CLIENTE CERRADO', 'VISITA REPROGRAMADA', 'CLIENTE INACTIVO']
 DAYS = ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'SABADO', 'DOMINGO']
-APP_VERSION = '2026.12.14.31'
+APP_VERSION = '2026.12.14.32'
 RIVERA_TZ = ZoneInfo('America/Montevideo')
 
 def utc_now_naive():
@@ -83,6 +83,11 @@ class User(db.Model):
     seller_name = db.Column(db.String(120), nullable=True)
     active = db.Column(db.Boolean, default=True)
     must_change_password = db.Column(db.Boolean, default=True)
+
+class AppMigration(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    key = db.Column(db.String(120), unique=True, nullable=False, index=True)
+    applied_at = db.Column(db.DateTime, default=utc_now_naive, nullable=False)
 
 class Client(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -532,6 +537,90 @@ def sync_embedded_routes():
         ))
     db.session.commit()
 
+def repair_eduardo_monday_once():
+    """Repara UNA sola vez la ruta Eduardo/LUNES sin borrar historial ni clientes manuales."""
+    migration_key = 'repair_eduardo_lunes_2026_12_14_v1'
+    if AppMigration.query.filter_by(key=migration_key).first():
+        return
+
+    master = [
+        r for r in load_embedded_routes()
+        if str(r.get('seller') or '').strip().title() == 'Eduardo'
+        and normalize_day(r.get('day')) == 'LUNES'
+    ]
+    if not master:
+        return
+
+    existing = Client.query.order_by(Client.id).all()
+    by_uid, by_name_addr, by_code = {}, {}, {}
+    for client in existing:
+        if client.route_uid:
+            by_uid.setdefault(str(client.route_uid).strip(), []).append(client)
+        by_name_addr.setdefault(
+            (normalize_route_text(client.name), normalize_route_text(client.address)), []
+        ).append(client)
+        code_key = normalize_route_text(client.code)
+        if code_key:
+            by_code.setdefault(code_key, []).append(client)
+
+    used_ids = set()
+
+    def first_unused(items):
+        for item in items or []:
+            if item.id not in used_ids:
+                return item
+        return None
+
+    for r in master:
+        uid = str(r.get('route_uid') or '').strip()
+        source_code = str(r.get('source_code') or '').strip()
+        provisional_code = str(r.get('provisional_code') or '').strip()
+        target_code = source_code or provisional_code
+        target_name = str(r.get('name') or '').strip()
+        target_address = str(r.get('address') or '').strip()
+        target_order = int(r.get('approved_order') or 0)
+
+        client = first_unused(by_uid.get(uid)) if uid else None
+        if not client:
+            client = first_unused(by_name_addr.get(
+                (normalize_route_text(target_name), normalize_route_text(target_address))
+            ))
+        if not client and target_code:
+            matches = by_code.get(normalize_route_text(target_code), [])
+            if len(matches) == 1:
+                client = first_unused(matches)
+
+        if client:
+            client.seller = 'Eduardo'
+            client.day = 'LUNES'
+            client.original_order = target_order
+            client.optimized_order = target_order
+            client.active = True
+            if uid and not client.route_uid:
+                client.route_uid = uid
+            used_ids.add(client.id)
+        else:
+            client = Client(
+                route_uid=uid or None,
+                code=target_code or next_client_code(),
+                name=target_name,
+                address=target_address,
+                seller='Eduardo',
+                day='LUNES',
+                original_order=target_order,
+                optimized_order=target_order,
+                latitude=r.get('latitude'),
+                longitude=r.get('longitude'),
+                active=True,
+            )
+            db.session.add(client)
+            db.session.flush()
+            used_ids.add(client.id)
+
+    # Marca persistente: no volver a aplicar esta restauración en futuros reinicios.
+    db.session.add(AppMigration(key=migration_key))
+    db.session.commit()
+
 def seed_data():
     if Client.query.count() == 0:
         with open(BASE / 'routes_embedded.json', encoding='utf-8') as f:
@@ -571,6 +660,7 @@ def ensure_db():
         ensure_schema_updates()
         seed_data()
         sync_embedded_routes()
+        repair_eduardo_monday_once()
         repair_missing_addresses_from_same_client()
         sanitize_all_client_coordinates()
         app._initialized = True
@@ -1677,6 +1767,7 @@ if __name__ == '__main__':
         ensure_schema_updates()
         seed_data()
         sync_embedded_routes()
+        repair_eduardo_monday_once()
         repair_missing_addresses_from_same_client()
         sanitize_all_client_coordinates()
     app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 8000)), debug=False, use_reloader=False)
